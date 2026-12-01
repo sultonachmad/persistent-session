@@ -1,532 +1,453 @@
-#!/usr/bin/env node
-/**
- * Integration tests for persistent-session.
- *
- * Uses a temporary local git repo as the storage "remote" and two
- * test folders to simulate the sendo layout. All content is made up.
- *
- * Run:  node test/integration.test.mjs
- */
-import { describe, it, before, after } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'fs';
-import { join, resolve } from 'path';
-import { execSync } from 'child_process';
-import { tmpdir } from 'os';
-import { randomBytes } from 'crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { EMAIL, PROJECT, SKILL_DIR, STORE, claudeRow, createWorld, git, userRow } from './helpers.mjs';
 
-// ── helpers ──
+let world; let a;
+beforeEach(() => { world = createWorld(); a = world.laptop('a'); });
+afterEach(() => world.cleanup());
 
-const TMP = join(tmpdir(), `persist-test-${randomBytes(4).toString('hex')}`);
-const BARE_REPO = join(TMP, 'remote.git');         // bare repo acting as "GitHub"
-const STORE_ROOT = join(TMP, 'store');              // override for ~/.claude/persistent-session/store
-const CLAUDE_DIR = join(TMP, 'fake-claude');        // override for ~/.claude
-const FOLDER1 = join(TMP, 'folder1');               // simulates ~/aidev/bak/sendo
-const FOLDER2 = join(TMP, 'folder2');               // simulates ~/aidev/codingan/sendo
-const SKILL_DIR = resolve(join(import.meta.dirname, '..'));
+const talk = text => [userRow(`question ${text}`), claudeRow(`answer ${text}`)];
+const remoteLog = format => git(world.remote, 'log', '--all', `--format=${format}`);
 
-function run(cmd, opts = {}) {
-  return execSync(cmd, { encoding: 'utf8', timeout: 15_000, ...opts }).trim();
+/** Change the remote directly, as someone else with access to it could. */
+function commitToRemote(change) {
+  const dir = join(world.root, `clone-${Math.random().toString(36).slice(2)}`);
+  git(world.root, 'clone', '-q', world.remote, dir);
+  change(dir);
+  git(dir, 'add', '-f', '.');
+  git(dir, '-c', 'user.name=Other', '-c', `user.email=${EMAIL}`, 'commit', '-qm', 'other');
+  git(dir, 'push', '-q', 'origin', 'HEAD');
 }
 
-function runScript(name, input, opts = {}) {
-  const env = {
-    ...process.env,
-    CLAUDE_CONFIG_DIR: CLAUDE_DIR,
-    HOME: TMP,  // so ~ resolves inside TMP
-  };
-  const cmd = `node "${join(SKILL_DIR, 'commands', name)}"`;
-  try {
-    const result = execSync(cmd, {
-      encoding: 'utf8',
-      timeout: 15_000,
-      input: JSON.stringify(input),
-      env,
-      cwd: opts.cwd || FOLDER1,
+function assertOk(result) {
+  assert.equal(result.ok, true, result.raw);
+  return result;
+}
+
+describe('setup', () => {
+  it('uses the chosen email in every commit, not the global one', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    assertOk(await a.save('c1'));
+    assert.deepEqual([...new Set(remoteLog('%ae%n%ce').split('\n'))], [EMAIL]);
+    assert.match(readFileSync(join(a.home, '.gitconfig'), 'utf8'), /work@corp\.example/);
+  });
+
+  it('needs a commit name and email, and leaves nothing behind without them', async () => {
+    assert.equal((await a.init({ userEmail: undefined })).ok, false);
+    assert.equal((await a.init({ userEmail: 'not-an-email' })).ok, false);
+    assert.equal(existsSync(a.store), false);
+  });
+
+  it('will not save to a store that has no email of its own', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    git(a.store, 'config', '--local', '--unset', 'user.email');
+    assert.match((await a.save('c1')).error, /set-identity/);
+    assertOk(await a.call('setup', {
+      action: 'set-identity', store: STORE, userName: 'Me', userEmail: EMAIL,
+    }));
+    assertOk(await a.save('c1'));
+  });
+
+  it('keeps the existing .gitignore, and keeps folder paths out of the store', async () => {
+    commitToRemote(dir => writeFileSync(join(dir, '.gitignore'), '*.log'));
+    await a.setup();
+    assert.match(readFileSync(join(a.store, '.gitignore'), 'utf8'), /^\*\.log\n/);
+    assert.ok(!git(world.remote, 'log', '--all', '-p').includes(a.folders[0]));
+    assert.equal(git(a.store, 'status', '--porcelain', '--ignored'), '');
+  });
+
+  it('finds the project from a subfolder, and never links a folder to two projects', async () => {
+    await a.setup();
+    const sub = join(a.folders[0], 'src');
+    mkdirSync(sub);
+    const found = await a.call('setup', { action: 'resolve', folder: sub });
+    assert.deepEqual(found.registered, { store: STORE, project: PROJECT, folder: a.folders[0] });
+    const none = await a.call('setup', { action: 'resolve', folder: a.home });
+    assert.equal(none.registered, null);
+    assert.match((await a.register(a.folders[0], { project: 'other' })).error, /already registered/);
+  });
+
+  it('asks before linking a folder with a different git remote, and hides passwords', async () => {
+    assertOk(await a.init());
+    a.folders.forEach((folder, i) => {
+      git(folder, 'init', '-q');
+      git(folder, 'remote', 'add', 'origin', `https://me:hunter2@example.com/repo${i}.git`);
     });
-    return JSON.parse(result);
-  } catch (e) {
-    // Script exited with code 1 — still parse stdout as JSON (die() outputs JSON)
-    if (e.stdout) {
-      try { return JSON.parse(e.stdout); } catch { /* fall through */ }
+    const first = assertOk(await a.register(a.folders[0]));
+    assert.equal(first.gitRemote, 'https://example.com/repo0.git');
+    const second = await a.register(a.folders[1]);
+    assert.equal(second.needsConfirmation, true);
+    assert.ok(!second.raw.includes('hunter2'));
+    assertOk(await a.register(a.folders[1], { confirmRemoteMismatch: true }));
+  });
+
+  it('rejects unsafe names and URLs containing a password', async () => {
+    assert.equal((await a.init({ name: '../escape' })).ok, false);
+    const url = await a.init({ gitUrl: 'https://me:hunter2@example.com/x.git' });
+    assert.equal(url.ok, false);
+    assert.ok(!url.raw.includes('hunter2'));
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    const marker = join(world.root, 'injected');
+    for (const session of ['../x', 'A', `x$(touch ${marker})`, '']) {
+      assert.equal((await a.save('c1', { session })).ok, false);
     }
-    throw e;
-  }
-}
-
-function createFakeTranscript(claudeDir, cwd, sessionId) {
-  const encoded = resolve(cwd).replace(/[^A-Za-z0-9]/g, '-');
-  const dir = join(claudeDir, 'projects', encoded);
-  mkdirSync(dir, { recursive: true });
-
-  const rows = [
-    { type: 'session-owner', sessionId, accountUuid: 'test', organizationUuid: 'test' },
-    {
-      type: 'user', sessionId, timestamp: Date.now(),
-      message: { content: 'Fix the login bug on the registration page' },
-      uuid: 'u1', isMeta: false, isSidechain: false,
-    },
-    {
-      type: 'assistant', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'text', text: 'I\'ll look at the registration page code.' },
-          { type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: `${cwd}/src/register.ts` } },
-        ],
-      },
-      uuid: 'a1', isSidechain: false,
-    },
-    {
-      type: 'user', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'tool_result', tool_use_id: 'tu1', content: 'file contents...', is_error: false },
-        ],
-      },
-      uuid: 'u2', isMeta: false, isSidechain: false,
-    },
-    {
-      type: 'assistant', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'text', text: 'Found the bug. The email validation regex is wrong.' },
-          { type: 'tool_use', id: 'tu2', name: 'Edit', input: { file_path: `${cwd}/src/register.ts` } },
-        ],
-      },
-      uuid: 'a2', isSidechain: false,
-    },
-    {
-      type: 'user', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'tool_result', tool_use_id: 'tu2', content: 'edit applied', is_error: false },
-        ],
-      },
-      uuid: 'u3', isMeta: false, isSidechain: false,
-    },
-    {
-      type: 'assistant', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'text', text: 'Fixed. The registration page should now accept valid emails.' },
-        ],
-      },
-      uuid: 'a3', isSidechain: false,
-    },
-  ];
-
-  writeFileSync(
-    join(dir, `${sessionId}.jsonl`),
-    rows.map(r => JSON.stringify(r)).join('\n') + '\n',
-  );
-  return join(dir, `${sessionId}.jsonl`);
-}
-
-function createFakeTranscriptWithSecret(claudeDir, cwd, sessionId) {
-  const encoded = resolve(cwd).replace(/[^A-Za-z0-9]/g, '-');
-  const dir = join(claudeDir, 'projects', encoded);
-  mkdirSync(dir, { recursive: true });
-
-  const rows = [
-    { type: 'session-owner', sessionId, accountUuid: 'test', organizationUuid: 'test' },
-    {
-      type: 'user', sessionId, timestamp: Date.now(),
-      message: { content: 'Set the API key' },
-      uuid: 'u1', isMeta: false, isSidechain: false,
-    },
-    {
-      type: 'assistant', sessionId, timestamp: Date.now(),
-      message: {
-        content: [
-          { type: 'text', text: 'Here is the config with your AWS key: AKIAIOSFODNN7EXAMPLE and secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' },
-        ],
-      },
-      uuid: 'a1', isSidechain: false,
-    },
-  ];
-
-  writeFileSync(
-    join(dir, `${sessionId}.jsonl`),
-    rows.map(r => JSON.stringify(r)).join('\n') + '\n',
-  );
-}
-
-// ── setup ──
-
-before(() => {
-  // Create temp dirs
-  for (const d of [TMP, FOLDER1, FOLDER2, CLAUDE_DIR]) mkdirSync(d, { recursive: true });
-
-  // Init folder1 and folder2 as git repos with same remote
-  run(`git init --bare "${BARE_REPO}"`);
-
-  // Folder 1: init and push
-  run('git init', { cwd: FOLDER1 });
-  run('git config user.email "test@test.com"', { cwd: FOLDER1 });
-  run('git config user.name "Test"', { cwd: FOLDER1 });
-  writeFileSync(join(FOLDER1, 'README.md'), `# Test project\n`);
-  run('git add -A && git commit -m "init"', { cwd: FOLDER1 });
-  run(`git remote add origin "${BARE_REPO}"`, { cwd: FOLDER1 });
-  run('git push -u origin HEAD', { cwd: FOLDER1 });
-
-  // Folder 2: clone from the same bare repo (so it has the same history)
-  run(`git clone "${BARE_REPO}" "${FOLDER2}-tmp"`);
-  // Move .git into FOLDER2 and set it up
-  rmSync(FOLDER2, { recursive: true, force: true });
-  run(`mv "${FOLDER2}-tmp" "${FOLDER2}"`);
-  run('git config user.email "test@test.com"', { cwd: FOLDER2 });
-  run('git config user.name "Test"', { cwd: FOLDER2 });
-
-  // Override store root to point inside CLAUDE_DIR
-  mkdirSync(join(CLAUDE_DIR, 'persistent-session', 'store'), { recursive: true });
-});
-
-after(() => {
-  try { rmSync(TMP, { recursive: true, force: true }); } catch { /* cleanup */ }
-});
-
-// ── Test 1: Setup ──
-
-describe('Test 1: Setup storage and register folders', () => {
-  it('should init a store from a bare repo', () => {
-    const r = runScript('setup.mjs', { action: 'init-store', name: 'test', gitUrl: BARE_REPO });
-    assert.equal(r.ok, true);
-    assert.ok(existsSync(r.path));
-  });
-
-  it('should register folder1 for project "test-project"', () => {
-    const r = runScript('setup.mjs', {
-      action: 'register-folder', store: 'test', project: 'test-project', folder: FOLDER1,
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.isNew, true);
-  });
-
-  it('should register folder2 for the same project', () => {
-    const r = runScript('setup.mjs', {
-      action: 'register-folder', store: 'test', project: 'test-project', folder: FOLDER2,
-    }, { cwd: FOLDER2 });
-    assert.equal(r.ok, true);
-    assert.equal(r.isNew, false);
-  });
-
-  it('should list the store with the project', () => {
-    const r = runScript('setup.mjs', { action: 'list-stores' });
-    assert.equal(r.stores.length, 1);
-    assert.equal(r.stores[0].name, 'test');
-    assert.ok(r.stores[0].projects.includes('test-project'));
+    assert.equal((await a.load({ saveId: '../../..' })).ok, false);
+    assert.equal(existsSync(marker), false);
   });
 });
 
-// ── Test 2: Save from folder1 ──
-
-const SESSION_ID1 = 'test-session-aaa111';
-const SESSION_ID2 = 'test-session-bbb222';
-
-describe('Test 2: Save a session from folder1', () => {
-  before(() => {
-    createFakeTranscript(CLAUDE_DIR, FOLDER1, SESSION_ID1);
+describe('save and load', () => {
+  it('continues in another folder, with all earlier conversations available', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    a.transcript(a.folders[1], 'c2', talk('two'));
+    const first = assertOk(await a.save('c1'));
+    assert.equal(first.pushed, true);
+    const second = assertOk(await a.save('c2', { parents: [first.saveId] }, { cwd: a.folders[1] }));
+    const listed = assertOk(await a.load());
+    assert.deepEqual(listed.latestSaves, [second.saveId]);
+    const loaded = assertOk(await a.load({ saveId: second.saveId }));
+    assert.equal(loaded.meta.agent, 'Claude Code 9.9.9');
+    const text = loaded.conversationPaths.map(p => readFileSync(p, 'utf8'));
+    assert.equal(text.length, 2);
+    assert.match(text[0], /answer two/);
+    assert.match(text[1], /answer one/);
   });
 
-  it('should save successfully', () => {
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-      summary: '## Goal or issue\nFix the login bug.\n\n## Current status and results\nFixed the email regex.\n',
-      parentSave: null, agent: 'Claude Code Test', sessionId: SESSION_ID1,
-      _skipSecretScan: true,
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.saveNumber, 1);
-    assert.equal(r.pushed, true);
-  });
-});
-
-// ── Test 3: Load from folder2 ──
-
-describe('Test 3: Load session from folder2', () => {
-  it('should pull and find the save', () => {
-    const r = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-    }, { cwd: FOLDER2 });
-    assert.equal(r.ok, true);
-    assert.equal(r.saves.length, 1);
-    assert.equal(r.latestSaves.length, 1);
-    assert.equal(r.isDiverged, false);
+  it('keeps both versions when a session diverges, and can combine them', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    const root = assertOk(await a.save('c1'));
+    const left = assertOk(await a.save('c1', { parents: [root.saveId] }));
+    const right = assertOk(await a.save('c1', { parents: [root.saveId] }));
+    const diverged = assertOk(await a.load());
+    assert.equal(diverged.isDiverged, true);
+    assert.deepEqual([...diverged.latestSaves].sort(), [left.saveId, right.saveId].sort());
+    const list = await a.call('list', { store: STORE, project: PROJECT });
+    assert.equal(list.sessions[0].isDiverged, true);
+    const info = await a.call('info', { store: STORE, project: PROJECT, session: 'idea' });
+    assert.equal(info.latestSaves.length, 2);
+    const joined = assertOk(await a.save('c1', { parents: [left.saveId, right.saveId] }));
+    assert.deepEqual((await a.load()).latestSaves, [joined.saveId]);
   });
 
-  it('should return summary and conversation path for save #1', () => {
-    const r = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login', saveNumber: 1,
-    }, { cwd: FOLDER2 });
-    assert.equal(r.ok, true);
-    assert.ok(r.summary.includes('Fix the login bug'));
-    assert.ok(existsSync(r.conversationPath));
-
-    // Verify conversation contains expected content
-    const conv = readFileSync(r.conversationPath, 'utf8');
-    assert.ok(conv.includes('Fix the login bug'));
-    assert.ok(conv.includes('email validation regex'));
-  });
-});
-
-// ── Test 4: Continue from folder2 and save ──
-
-describe('Test 4: Continue and save from folder2', () => {
-  before(() => {
-    createFakeTranscript(CLAUDE_DIR, FOLDER2, SESSION_ID2);
+  it('needs a real parent when a session already has saves', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    assertOk(await a.save('c1'));
+    assert.match((await a.save('c1')).error, /already has saves/);
+    const missing = '20260101T000000000Z-0123456789abcdef';
+    assert.match((await a.save('c1', { parents: [missing] })).error, /not found/);
   });
 
-  it('should save with parentSave=1', () => {
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-      summary: '## Goal or issue\nFix the login bug.\n\n## Current status and results\nFixed email regex. Also added password strength check.\n',
-      parentSave: 1, agent: 'Claude Code Test', sessionId: SESSION_ID2,
-      _skipSecretScan: true,
-    }, { cwd: FOLDER2 });
-    assert.equal(r.ok, true);
-    assert.equal(r.saveNumber, 2);
-    assert.equal(r.pushed, true);
-  });
-});
-
-// ── Test 5: Divergence — save from folder1 also from save #1 ──
-
-const SESSION_ID3 = 'test-session-ccc333';
-
-describe('Test 5: Create a diverged session', () => {
-  before(() => {
-    createFakeTranscript(CLAUDE_DIR, FOLDER1, SESSION_ID3);
+  it('only saves from a folder registered to that project', async () => {
+    await a.setup();
+    const outside = join(a.home, 'outside');
+    mkdirSync(outside);
+    a.transcript(outside, 'c9', talk('outside'));
+    assert.match((await a.save('c9', {}, { cwd: outside })).error, /not registered/);
+    assert.match((await a.save('c9')).error, /not started in/);
   });
 
-  it('should save with parentSave=1 (same as save #2)', () => {
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-      summary: '## Goal or issue\nFix the login bug.\n\n## Current status and results\nFixed email regex. Added rate limiting instead.\n',
-      parentSave: 1, agent: 'Claude Code Test', sessionId: SESSION_ID3,
-      _skipSecretScan: true,
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.saveNumber, 3);
-    assert.equal(r.pushed, true);
-  });
-});
-
-// ── Test 6: Load diverged session ──
-
-describe('Test 6: Load a diverged session', () => {
-  it('should report isDiverged=true with two latest saves', () => {
-    const r = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.isDiverged, true);
-    assert.equal(r.latestSaves.length, 2);
-    assert.ok(r.latestSaves.includes(2));
-    assert.ok(r.latestSaves.includes(3));
-  });
-
-  it('should load either diverged save by number', () => {
-    const r2 = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login', saveNumber: 2,
-    }, { cwd: FOLDER1 });
-    assert.ok(r2.summary.includes('password strength'));
-
-    const r3 = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login', saveNumber: 3,
-    }, { cwd: FOLDER1 });
-    assert.ok(r3.summary.includes('rate limiting'));
-  });
-});
-
-// ── Test 7: Cross-folder save ──
-
-const SESSION_ID4 = 'test-session-ddd444';
-
-describe('Test 7: Save from folder2 reading folder1 conversation', () => {
-  before(() => {
-    createFakeTranscript(CLAUDE_DIR, FOLDER1, SESSION_ID4);
-  });
-
-  it('should save using crossFolder pointing to folder1', () => {
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'cross-folder-test',
-      summary: '## Goal or issue\nTest cross-folder save.\n',
-      parentSave: null, agent: 'Claude Code Test',
-      sessionId: SESSION_ID4, crossFolder: FOLDER1,
-      _skipSecretScan: true,
-    }, { cwd: FOLDER2 });
-    assert.equal(r.ok, true);
-    assert.equal(r.saveNumber, 1);
-    assert.equal(r.pushed, true);
-  });
-});
-
-// ── Test 8: Secret scanning ──
-
-describe('Test 8: Save with a planted secret', () => {
-  let hasGitleaks = false;
-
-  before(() => {
-    try {
-      execSync('gitleaks version', { encoding: 'utf8', timeout: 5000 });
-      hasGitleaks = true;
-    } catch { /* not installed */ }
-
-    // Create transcript either way (the no-gitleaks path still needs one)
-    createFakeTranscriptWithSecret(CLAUDE_DIR, FOLDER1, 'secret-session');
-  });
-
-  it('should block save when gitleaks finds a secret (or report gitleaks missing)', () => {
-    if (!hasGitleaks) {
-      // If gitleaks is not installed, the script should still fail
-      const r = runScript('save.mjs', {
-        store: 'test', project: 'test-project', session: 'secret-test',
-        summary: '## Goal\nTest.\n', parentSave: null,
-        agent: 'Test', sessionId: 'secret-session',
-      }, { cwd: FOLDER1 });
-      assert.equal(r.ok, false);
-      assert.ok(r.error.includes('gitleaks'));
-      return;
+  it('only loads into a folder registered to that project', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    const { saveId } = assertOk(await a.save('c1'));
+    const input = { store: STORE, project: PROJECT, session: 'idea' };
+    for (const extra of [{}, { saveId }]) {
+      const result = await a.call('load', { ...input, ...extra }, { cwd: a.home });
+      assert.match(result.error, /not registered/);
+      assert.equal(result.summary, undefined);
     }
+  });
 
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'secret-test',
-      summary: '## Goal\nTest.\n', parentSave: null,
-      agent: 'Test', sessionId: 'secret-session',
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, false);
-    assert.ok(r.secretsFound || r.error);
+  it('does not commit unrelated files in the store', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    writeFileSync(join(a.store, 'private-notes.txt'), 'not scanned');
+    assert.match((await a.save('c1')).error, /uncommitted/);
+    assert.equal(git(a.store, 'ls-files', 'private-notes.txt'), '');
   });
 });
 
-// ── Test 9: Save while offline ──
+describe('saving from another folder', () => {
+  it('finds, previews and saves exactly the part that was reviewed', async () => {
+    await a.setup();
+    const [one, two] = a.folders;
+    a.transcript(one, 'busy', talk('reviewed'));
+    a.transcript(two, 'mine', talk('mine'));
+    const at = { cwd: two };
+    const base = { store: STORE, project: PROJECT, folder: one };
+    const list = assertOk(await a.call('conversations', { action: 'list', ...base }, at));
+    assert.deepEqual(list.conversations.map(c => c.id), ['busy']);
+    assert.match(list.conversations[0].firstMessage, /question reviewed/);
+    const preview = assertOk(await a.call('conversations',
+      { action: 'preview', ...base, conversationId: 'busy' }, at));
+    assert.match(readFileSync(preview.path, 'utf8'), /answer reviewed/);
 
-describe('Test 9: Save and push while offline', () => {
-  const SESSION_ID5 = 'test-session-eee555';
-
-  before(() => {
-    createFakeTranscript(CLAUDE_DIR, FOLDER1, SESSION_ID5);
-
-    // Break the remote to simulate offline
-    const storeDir = join(CLAUDE_DIR, 'persistent-session', 'store', 'test');
-    run(`git remote set-url origin /nonexistent/path.git`, { cwd: storeDir });
+    a.transcript(one, 'busy', [...talk('reviewed'), ...talk('later')]); // Folder one keeps working.
+    const saved = assertOk(await a.save('busy',
+      { sourceFolder: one, throughLine: preview.throughLine }, at));
+    const loaded = assertOk(await a.load({ saveId: saved.saveId }));
+    const text = readFileSync(loaded.conversationPaths[0], 'utf8');
+    assert.match(text, /answer reviewed/);
+    assert.doesNotMatch(text, /later|mine/);
+    assert.equal(loaded.meta.stillInProgress, true);
+    assert.equal(loaded.meta.sourceFolder, one);
+    assert.ok(loaded.meta.lastMessageAt);
+    assert.equal(existsSync(preview.path), false);
   });
 
-  after(() => {
-    // Restore the remote
-    const storeDir = join(CLAUDE_DIR, 'persistent-session', 'store', 'test');
-    run(`git remote set-url origin "${BARE_REPO}"`, { cwd: storeDir });
-  });
-
-  it('should commit locally and report NOT PUSHED', () => {
-    const r = runScript('save.mjs', {
-      store: 'test', project: 'test-project', session: 'offline-test',
-      summary: '## Goal\nTest offline save.\n', parentSave: null,
-      agent: 'Test', sessionId: SESSION_ID5,
-      _skipSecretScan: true,
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.pushed, false);
-    assert.ok(r.pushError);
-  });
-});
-
-// ── Test 10: Load while offline ──
-
-describe('Test 10: Load while offline', () => {
-  before(() => {
-    // Break the remote again
-    const storeDir = join(CLAUDE_DIR, 'persistent-session', 'store', 'test');
-    run(`git remote set-url origin /nonexistent/path.git`, { cwd: storeDir });
-  });
-
-  after(() => {
-    const storeDir = join(CLAUDE_DIR, 'persistent-session', 'store', 'test');
-    run(`git remote set-url origin "${BARE_REPO}"`, { cwd: storeDir });
-  });
-
-  it('should warn offline and still return saves', () => {
-    const r = runScript('load.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-    }, { cwd: FOLDER1 });
-    assert.equal(r.ok, true);
-    assert.equal(r.offline, true);
-    assert.ok(r.saves.length > 0);
+  it('needs the reviewed line, and the conversation from the chosen folder', async () => {
+    await a.setup();
+    const [one, two] = a.folders;
+    a.transcript(one, 'busy', talk('busy'));
+    a.transcript(two, 'mine', talk('mine'));
+    assert.match((await a.save('busy', { sourceFolder: one }, { cwd: two })).error, /throughLine/);
+    const wrong = await a.save('mine', { sourceFolder: one, throughLine: 2 }, { cwd: two });
+    assert.match(wrong.error, /not started in/);
   });
 });
 
-// ── Converter unit tests ──
+describe('offline and two laptops', () => {
+  it('keeps an offline save, warns on load, and really pushes it on retry', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    a.breakRemote();
+    const saved = assertOk(await a.save('c1'));
+    assert.equal(saved.pushed, false);
+    assert.ok(saved.pushError);
+    const loaded = assertOk(await a.load());
+    assert.equal(loaded.synced, false);
+    assert.ok(loaded.syncError);
+    assert.equal(loaded.unpushed, 1);
+    const early = await a.call('push', { store: STORE });
+    assert.equal(early.pushed, false);
+    assert.ok(!remoteLog('%s').includes(saved.saveId));
 
-describe('Converter', () => {
-  it('should convert a transcript to Markdown', async () => {
-    const { convertTranscript } = await import('../lib/converter.mjs');
-    const tPath = createFakeTranscript(CLAUDE_DIR, join(TMP, 'conv-test'), 'conv-test-1');
-    const { markdown, lastIncompleteSkipped } = convertTranscript(tPath, join(TMP, 'conv-test'));
-    assert.ok(markdown.includes('# Conversation'));
-    assert.ok(markdown.includes('## You'));
-    assert.ok(markdown.includes('## Claude'));
-    assert.ok(markdown.includes('🔧 `Read`'));
-    assert.ok(markdown.includes('🔧 `Edit`'));
-    assert.ok(markdown.includes('✅'));
-    assert.equal(lastIncompleteSkipped, false);
+    a.fixRemote();
+    const retried = assertOk(await a.call('push', { store: STORE }));
+    assert.equal(retried.pushed, true);
+    assert.ok(remoteLog('%s').includes(saved.saveId));
+    assert.equal((await a.load()).unpushed, 0);
   });
 
-  it('should handle incomplete last line gracefully', async () => {
-    const { convertTranscript } = await import('../lib/converter.mjs');
-    const encoded = resolve(join(TMP, 'incomplete-test')).replace(/[^A-Za-z0-9]/g, '-');
-    const dir = join(CLAUDE_DIR, 'projects', encoded);
-    mkdirSync(dir, { recursive: true });
-    const rows = [
-      JSON.stringify({ type: 'user', sessionId: 'x', message: { content: 'hello' }, isMeta: false, isSidechain: false }),
-      JSON.stringify({ type: 'assistant', sessionId: 'x', message: { content: [{ type: 'text', text: 'hi' }] }, isSidechain: false }),
-      '{"type":"assistant","incomplete',  // truncated
-    ];
-    const p = join(dir, 'x.jsonl');
-    writeFileSync(p, rows.join('\n') + '\n');
-    const { markdown, lastIncompleteSkipped } = convertTranscript(p, join(TMP, 'incomplete-test'));
-    assert.equal(lastIncompleteSkipped, true);
-    assert.ok(markdown.includes('incomplete'));
+  it('two laptops can both save from the same save, even while one is offline', async () => {
+    const b = world.laptop('b');
+    await a.setup();
+    await b.setup();
+    for (const laptop of [a, b]) laptop.transcript(laptop.folders[0], 'c1', talk('one'));
+    const root = assertOk(await a.save('c1'));
+    assert.equal((await b.load()).saves.length, 1);
+    a.breakRemote();
+    const fromA = assertOk(await a.save('c1', { parents: [root.saveId] }));
+    const fromB = assertOk(await b.save('c1', { parents: [root.saveId] }));
+    assert.deepEqual([fromA.pushed, fromB.pushed], [false, true]);
+    a.fixRemote();
+    assert.equal(assertOk(await a.call('push', { store: STORE })).pushed, true);
+    for (const laptop of [a, b]) {
+      const result = assertOk(await laptop.load());
+      assert.equal(result.synced, true);
+      assert.deepEqual([...result.latestSaves].sort(), [fromA.saveId, fromB.saveId].sort());
+      assert.equal(git(laptop.store, 'status', '--porcelain'), '');
+    }
   });
 
-  it('should throw on non-last unparseable line', async () => {
-    const { convertTranscript } = await import('../lib/converter.mjs');
-    const encoded = resolve(join(TMP, 'bad-test')).replace(/[^A-Za-z0-9]/g, '-');
-    const dir = join(CLAUDE_DIR, 'projects', encoded);
-    mkdirSync(dir, { recursive: true });
-    const rows = [
-      '{"broken json',  // bad line in the middle
-      JSON.stringify({ type: 'user', sessionId: 'x', message: { content: 'hello' }, isMeta: false, isSidechain: false }),
-    ];
-    const p = join(dir, 'bad.jsonl');
-    writeFileSync(p, rows.join('\n') + '\n');
-    assert.throws(() => convertTranscript(p, join(TMP, 'bad-test')), /Unparseable.*line 1/);
+  it('two laptops can set up the same empty store and project while one is offline', async () => {
+    const b = world.laptop('b');
+    assertOk(await a.init());
+    assertOk(await b.init());
+    b.breakRemote();
+    assertOk(await a.register(a.folders[0]));
+    assertOk(await b.register(b.folders[0]));
+    b.fixRemote();
+    assert.equal(assertOk(await b.call('push', { store: STORE })).pushed, true);
+  });
+
+  it('two folders on one laptop can save at the same time', async () => {
+    await a.setup();
+    const results = await Promise.all([0, 1, 0, 1].map((folder, i) => {
+      a.transcript(a.folders[folder], `c${i}`, talk(String(i)));
+      return a.save(`c${i}`, { session: `s${i}` }, { cwd: a.folders[folder] });
+    }));
+    results.forEach(r => { assertOk(r); assert.equal(r.pushed, true, r.raw); });
+    assert.equal(git(a.store, 'status', '--porcelain'), '');
+  });
+
+  it('undoes a conflicted update, reports it, and never force-pushes', async () => {
+    const b = world.laptop('b');
+    await a.setup();
+    await b.setup();
+    const commitReadme = (laptop, text) => {
+      writeFileSync(join(laptop.store, 'README.md'), text);
+      git(laptop.store, 'commit', '-qam', text);
+    };
+    commitReadme(a, 'from a');
+    git(a.store, 'push', '-q');
+    commitReadme(b, 'from b');
+    const before = git(world.remote, 'rev-parse', 'main');
+    const head = git(b.store, 'rev-parse', 'HEAD');
+    const pushed = await b.call('push', { store: STORE });
+    assert.equal(pushed.pushed, false);
+    const loaded = await b.call('load', { store: STORE, project: PROJECT, session: 'idea' });
+    assert.equal(loaded.ok, false);
+    assert.match(loaded.error, /conflict/);
+    assert.equal(git(world.remote, 'rev-parse', 'main'), before);
+    assert.equal(git(b.store, 'rev-parse', 'HEAD'), head);
+    assert.equal(existsSync(join(b.store, '.git', 'rebase-merge')), false);
+  });
+
+  it('removes the new save if it cannot be committed', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    writeFileSync(join(a.store, '.git/hooks/pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    assert.match((await a.save('c1')).error, /could not be committed/);
+    assert.equal(git(a.store, 'status', '--porcelain'), '');
+    assert.equal(existsSync(join(a.store, 'projects/demo/sessions/idea')), false);
   });
 });
 
-// ── List and Info ──
-
-describe('List and Info', () => {
-  it('list should show stores', () => {
-    const r = runScript('list.mjs', {});
-    assert.equal(r.ok, true);
-    assert.ok(r.stores.length >= 1);
+describe('keeping stores separate', () => {
+  it('rejects symbolic links from the remote, during setup and updates', async () => {
+    const secret = join(world.root, 'other-store.txt');
+    writeFileSync(secret, 'WORK CONTENT');
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    assertOk(await a.save('c1'));
+    const head = git(a.store, 'rev-parse', 'HEAD');
+    commitToRemote(dir => symlinkSync(secret, join(dir, 'projects', PROJECT, 'link.md')));
+    const loaded = await a.load();
+    assert.equal(loaded.ok, false);
+    assert.match(loaded.error, /symbolic link/);
+    assert.equal(git(a.store, 'rev-parse', 'HEAD'), head);
+    const b = world.laptop('b');
+    assert.match((await b.init()).error, /symbolic link/);
+    assert.equal(existsSync(b.store), false);
   });
 
-  it('list should show sessions in a project', () => {
-    const r = runScript('list.mjs', { store: 'test', project: 'test-project' });
-    assert.equal(r.ok, true);
-    assert.ok(r.sessions.length >= 1);
-    const fix = r.sessions.find(s => s.name === 'fix-login');
-    assert.ok(fix);
-    assert.ok(fix.isDiverged);
+  it('does not read or write through a symbolic link that is already in a store', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    const { saveId } = assertOk(await a.save('c1'));
+    const sessions = join(a.store, 'projects', PROJECT, 'sessions');
+    symlinkSync(join(sessions, 'idea'), join(sessions, 'evil'));
+    const result = await a.load({ session: 'evil', saveId });
+    assert.equal(result.ok, false);
+    assert.equal(result.summary, undefined);
   });
 
-  it('info should show session status', () => {
-    const r = runScript('info.mjs', {
-      store: 'test', project: 'test-project', session: 'fix-login',
-    });
-    assert.equal(r.ok, true);
-    assert.ok(r.isDiverged);
-    assert.equal(r.latestSaves.length, 2);
+  it('never uses a folder list from the remote', async () => {
+    await a.setup();
+    const work = join(a.home, 'work');
+    mkdirSync(work);
+    commitToRemote(dir => writeFileSync(join(dir, 'local.json'),
+      JSON.stringify({ folders: { [PROJECT]: [work] } })));
+    await a.load();
+    assert.equal((await a.call('setup', { action: 'resolve', folder: work })).registered, null);
+    assert.ok((await a.call('setup', { action: 'resolve', folder: a.folders[0] })).registered);
+  });
+
+  it('does not save conversations that used a folder from another store', async () => {
+    await a.setup();
+    const otherRemote = join(world.root, 'work.git');
+    git(world.root, 'init', '-q', '--bare', '-b', 'main', otherRemote);
+    const nested = join(a.folders[0], 'work');
+    mkdirSync(nested);
+    assertOk(await a.init({ name: 'work', gitUrl: otherRemote }));
+    assertOk(await a.register(nested, { store: 'work', project: 'job' }));
+    a.transcript(nested, 'started', talk('work'));
+    a.transcript(a.folders[0], 'moved', [userRow('home'), userRow('work', { cwd: nested })]);
+    for (const id of ['started', 'moved']) {
+      const result = await a.save(id);
+      assert.equal(result.ok, false, id);
+      assert.match(result.error, /not started in|another store/);
+    }
+    const list = await a.call('conversations',
+      { action: 'list', store: STORE, project: PROJECT, folder: a.folders[0] });
+    assert.ok(!list.raw.includes('question work') && !list.raw.includes('"started"') && !list.raw.includes('"moved"'));
+  });
+});
+
+describe('review fixes', () => {
+  it('uses the store email even if git settings in the environment say otherwise', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'c1', talk('one'));
+    const env = {
+      GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'user.email', GIT_CONFIG_VALUE_0: 'env@corp.example',
+      GIT_CONFIG_KEY_1: 'author.email', GIT_CONFIG_VALUE_1: 'env@corp.example',
+      GIT_AUTHOR_EMAIL: 'env@corp.example', GIT_COMMITTER_EMAIL: 'env@corp.example',
+    };
+    assertOk(await a.save('c1', {}, { env }));
+    assert.deepEqual([...new Set(remoteLog('%ae%n%ce').split('\n'))], [EMAIL]);
+  });
+
+  it('lists conversations started in a subfolder', async () => {
+    await a.setup();
+    const sub = join(a.folders[0], 'src');
+    mkdirSync(sub);
+    a.transcript(sub, 'sub', talk('sub'));
+    const list = await a.call('conversations',
+      { action: 'list', store: STORE, project: PROJECT, folder: a.folders[0] });
+    assert.deepEqual(list.conversations.map(c => c.id), ['sub']);
+  });
+
+  it('needs a preview for any conversation except the current one', async () => {
+    await a.setup();
+    a.transcript(a.folders[0], 'current', talk('current'));
+    a.transcript(a.folders[0], 'sibling', talk('sibling'));
+    const env = { CLAUDE_CODE_SESSION_ID: 'current' };
+    assert.match((await a.save('sibling', {}, { env })).error, /throughLine/);
+    const saved = assertOk(await a.save('sibling', { throughLine: 2 }, { env }));
+    assert.equal(saved.stillInProgress, true);
+    assertOk(await a.save('current', { session: 'mine' }, { env }));
+  });
+
+  it('pushes again if the other laptop pushes first', async () => {
+    const b = world.laptop('b');
+    await a.setup();
+    await b.setup();
+    for (const laptop of [a, b]) laptop.transcript(laptop.folders[0], 'c1', talk('one'));
+    b.breakRemote();
+    const fromB = assertOk(await b.save('c1', { session: 'from-b' }));
+    b.fixRemote();
+    // Just before A's first push, B pushes.
+    const hook = join(a.store, '.git/hooks/pre-push');
+    const marker = join(world.root, 'raced');
+    writeFileSync(hook, `#!/bin/sh\n[ -e '${marker}' ] && exit 0\ntouch '${marker}'\n`
+      + `unset GIT_DIR\ngit -C '${b.store}' fetch -q && git -C '${b.store}' rebase -q origin/main `
+      + `&& git -C '${b.store}' push -q\nexit 0\n`);
+    chmodSync(hook, 0o755);
+    const fromA = assertOk(await a.save('c1', { session: 'from-a' }));
+    assert.equal(fromA.pushed, true, fromA.raw);
+    assert.ok(existsSync(marker));
+    for (const { saveId } of [fromA, fromB]) assert.ok(remoteLog('%s').includes(saveId));
+  });
+
+  it('explains what to do if an earlier command was interrupted', async () => {
+    await a.setup();
+    writeFileSync(join(a.store, '.git/persistent-session.lock'), '999999999');
+    assert.match((await a.load()).error, /stopped before it finished/);
+  });
+});
+
+describe('instructions', () => {
+  it('use commands that exist, and have no way to skip the scan', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    assert.doesNotMatch(skill, /\/persist:/);
+    for (const [, name] of skill.matchAll(/commands\/([a-z]+)\.mjs/g)) {
+      assert.ok(existsSync(join(SKILL_DIR, 'commands', `${name}.mjs`)), name);
+    }
+    const source = ['setup', 'save', 'load', 'push', 'list', 'info', 'conversations']
+      .map(name => readFileSync(join(SKILL_DIR, 'commands', `${name}.mjs`), 'utf8')).join('\n');
+    const fields = [...skill.matchAll(/"([A-Za-z]+)":/g)].map(match => match[1]);
+    assert.ok(fields.includes('throughLine') && fields.includes('resolutions'));
+    for (const field of fields) assert.match(source, new RegExp(`\\b${field}\\b`), field);
+    const save = readFileSync(join(SKILL_DIR, 'commands/save.mjs'), 'utf8');
+    assert.doesNotMatch(save, /skipSecretScan/);
   });
 });

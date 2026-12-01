@@ -1,129 +1,143 @@
 #!/usr/bin/env node
 /**
- * persist:save — write a Save (summary + conversation + meta), scan, commit, push.
- *
- * Stdin JSON:
- *   { store, project, session, summary, parentSave, agent,
- *     sessionId, crossFolder?, stillInProgress? }
+ * Scan a save, then commit and push it. Nothing enters the store until the scan passes. Input:
+ *   { store, project, session, summary, parents, conversationId,
+ *     sourceFolder?, throughLine?, stillInProgress?, resolutions?: { hide?, allow? } }
+ * Any conversation except the current one must be previewed first. Use the preview's throughLine,
+ * and set sourceFolder if it's from another folder.
  */
-import { resolve } from 'path';
-import { existsSync } from 'fs';
-import { storePath, claudeDir, transcriptPath, encodePath } from '../lib/paths.mjs';
-import { nextSaveNumber, writeSave } from '../lib/store.mjs';
-import { getGitState, commitAndPush, pull } from '../lib/git-ops.mjs';
-import { convertTranscript, convertSubagents } from '../lib/converter.mjs';
-import { scanForSecrets } from '../lib/secrets.mjs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { errorWith, runCommand } from '../lib/command.mjs';
+import { findConversation, removePreview } from '../lib/conversations.mjs';
+import { convertConversation } from '../lib/converter.mjs';
+import { commitPaths, getGitState, push, requireIdentity, sync } from '../lib/git-ops.mjs';
+import { requireRegistration } from '../lib/local-config.mjs';
+import { withStoreLock } from '../lib/lock.mjs';
+import { stagingRoot } from '../lib/paths.mjs';
+import { describe, hideSecrets, scan } from '../lib/secrets.mjs';
+import {
+  listSaves, newSaveId, projectExists, publishSave, requireStore, unpublishSave,
+} from '../lib/store.mjs';
+import * as check from '../lib/validate.mjs';
 
-function out(obj) { process.stdout.write(JSON.stringify(obj, null, 2) + '\n'); }
-function die(msg) { out({ ok: false, error: msg }); process.exit(1); }
-
-async function main() {
-  const chunks = [];
-  for await (const c of process.stdin) chunks.push(c);
-  const input = JSON.parse(Buffer.concat(chunks).toString());
-
-  const { store, project, session, summary, parentSave, agent, sessionId } = input;
-  const crossFolder = input.crossFolder || null;
-  const stillInProgress = input.stillInProgress || false;
-  const skipSecretScan = input._skipSecretScan || false;
-
-  if (!store || !project || !session || !summary || !sessionId) {
-    die('store, project, session, summary and sessionId are required');
-  }
-
-  const sp = storePath(store);
-  if (!existsSync(sp)) die(`Store "${store}" not found.`);
-
-  // Pull latest before saving (to get new save numbers from other laptops)
-  pull(sp);
-
-  // Determine source folder and transcript
-  const sourceFolder = crossFolder || process.cwd();
-  const tPath = transcriptPath(sourceFolder, sessionId);
-  if (!existsSync(tPath)) {
-    die(`Transcript not found: ${tPath}`);
-  }
-
-  // Convert conversation
-  let conversation;
-  try {
-    const result = convertTranscript(tPath, sourceFolder);
-    conversation = result.markdown;
-
-    // Append subagent conversations
-    const subs = convertSubagents(claudeDir(), sourceFolder, sessionId, sourceFolder);
-    for (const sub of subs) {
-      if (sub.markdown) {
-        conversation += '\n---\n\n' + sub.markdown;
-      }
-    }
-  } catch (e) {
-    die(`Conversation conversion failed: ${e.message}`);
-  }
-
-  // Build metadata
-  const gitState = getGitState(sourceFolder);
-  const meta = {
-    timestamp: new Date().toISOString(),
-    parentSave: parentSave ?? null,
-    sourceFolder,
-    agent: agent || null,
-    gitState,
-    stillInProgress,
-    sessionId,
+function readInput(input) {
+  const resolutions = input.resolutions ?? {};
+  return {
+    store: check.name(input.store, 'store'),
+    project: check.name(input.project, 'project'),
+    session: check.name(input.session, 'session'),
+    summary: check.text(input.summary, 'summary'),
+    parents: check.stringList(input.parents, 'parents').map(check.saveId),
+    conversationId: check.conversationId(input.conversationId),
+    hide: check.stringList(resolutions.hide, 'resolutions.hide'),
+    allow: check.stringList(resolutions.allow, 'resolutions.allow'),
   };
-
-  // Determine save number
-  const saveNum = nextSaveNumber(store, project, session);
-
-  // Write files
-  const saveDir = writeSave(store, project, session, saveNum, {
-    summary,
-    conversation,
-    meta,
-  });
-
-  // Scan for secrets (can be skipped in tests)
-  if (skipSecretScan) {
-    // Commit and push directly
-    const commitMsg = `save: ${project}/${session} #${saveNum}`;
-    const result = commitAndPush(sp, commitMsg);
-    if (!result.ok) die(result.error);
-    out({ ok: true, saveNumber: saveNum, pushed: result.pushed, pushError: result.pushed ? undefined : result.error });
-    return;
-  }
-
-  const scan = scanForSecrets(saveDir);
-  if (!scan.ok) {
-    // Remove the save directory since it failed scanning
-    const { rmSync } = await import('fs');
-    try { rmSync(saveDir, { recursive: true, force: true }); } catch { /* best effort */ }
-    // Reset git state
-    try {
-      const { execSync } = await import('child_process');
-      execSync('git checkout -- .', { cwd: sp });
-    } catch { /* best effort */ }
-
-    if (scan.findings) {
-      out({ ok: false, secretsFound: scan.findings });
-    } else {
-      die(scan.error);
-    }
-    return;
-  }
-
-  // Commit and push
-  const commitMsg = `save: ${project}/${session} #${saveNum}`;
-  const result = commitAndPush(sp, commitMsg);
-
-  if (!result.ok) die(result.error);
-
-  out({
-    ok: true,
-    saveNumber: saveNum,
-    pushed: result.pushed,
-    pushError: result.pushed ? undefined : result.error,
-  });
 }
 
-main().catch(e => die(e.message));
+/** Both the current folder and the conversation's folder must belong to this project. */
+function readSource(input, { store, project, conversationId }) {
+  const here = requireRegistration(check.folder(process.cwd()), store, project);
+  const folder = input.sourceFolder
+    ? requireRegistration(check.folder(input.sourceFolder), store, project) : here;
+  // Claude Code sets this variable for the scripts it runs.
+  const currentId = process.env.CLAUDE_CODE_SESSION_ID;
+  const isOther = folder !== here || Boolean(currentId && currentId !== conversationId);
+  if (isOther && input.throughLine === undefined) {
+    throw new Error('Preview this conversation first, then use its throughLine.');
+  }
+  const path = findConversation(conversationId, folder);
+  return {
+    folder,
+    // Another agent may still be working, so only an explicit false means it's finished.
+    stillInProgress: isOther ? input.stillInProgress !== false : input.stillInProgress === true,
+    ...convertConversation(path, folder, { throughLine: input.throughLine }),
+  };
+}
+
+function buildSave(options, source) {
+  return {
+    summary: options.summary.trim() + '\n',
+    conversation: source.markdown,
+    meta: {
+      version: 1,
+      timestamp: new Date().toISOString(),
+      parents: options.parents,
+      sourceFolder: source.folder,
+      conversationId: options.conversationId,
+      throughLine: source.throughLine,
+      lastMessageAt: source.lastMessageAt,
+      lastLineSkipped: source.lastLineSkipped,
+      stillInProgress: source.stillInProgress,
+      agent: source.agentVersion ? `Claude Code ${source.agentVersion}` : 'Claude Code',
+      gitState: getGitState(source.folder),
+    },
+  };
+}
+
+function writeFiles(dir, save) {
+  writeFileSync(join(dir, 'summary.md'), save.summary);
+  writeFileSync(join(dir, 'conversation.md'), save.conversation);
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify(save.meta, null, 2) + '\n');
+}
+
+/** Write and scan the files. Hidden values are removed, then everything is scanned again. */
+function stageAndScan(dir, save, { hide, allow }) {
+  writeFiles(dir, save);
+  let findings = scan(dir);
+  const ids = describe(findings).map(finding => finding.id);
+  const secrets = findings.filter((_, i) => hide.includes(ids[i])).map(finding => finding.secret);
+  if (secrets.length) {
+    writeFiles(dir, hideSecrets(save, secrets));
+    findings = scan(dir);
+  }
+  const blocked = describe(findings).filter(finding => !allow.includes(finding.id));
+  if (blocked.length) {
+    throw errorWith('Possible secrets were found, so nothing was saved.', { secretsFound: blocked });
+  }
+}
+
+function checkParents({ store, project, session, parents }) {
+  const ids = listSaves(store, project, session).map(save => save.id);
+  const missing = parents.find(id => !ids.includes(id));
+  if (missing) throw new Error(`Parent save ${missing} was not found in this session.`);
+  if (ids.length && parents.length === 0) {
+    throw new Error(`Session "${session}" already has saves. Load one to continue it, or use a new session name.`);
+  }
+}
+
+function publish(repo, staged, options) {
+  const { store, project, session } = options;
+  const update = sync(repo);
+  if (!projectExists(store, project)) throw new Error(`Project "${project}" was not found in this store.`);
+  checkParents(options);
+  const saveId = newSaveId();
+  const dir = publishSave(staged, store, project, session, saveId);
+  try {
+    commitPaths(repo, [dir], `save: ${project}/${session} ${saveId}`);
+  } catch (error) {
+    unpublishSave(dir);
+    throw error;
+  }
+  const pushed = update.synced ? push(repo) : { pushed: false, pushError: update.syncError };
+  return { ok: true, saveId, ...pushed };
+}
+
+runCommand(async input => {
+  const options = readInput(input);
+  const repo = requireStore(options.store);
+  requireIdentity(repo);
+  const source = readSource(input, options);
+
+  mkdirSync(stagingRoot(), { recursive: true, mode: 0o700 });
+  const staged = mkdtempSync(join(stagingRoot(), 'save-'));
+  try {
+    chmodSync(staged, 0o700);
+    stageAndScan(staged, buildSave(options, source), options);
+    const result = await withStoreLock(repo, () => publish(repo, staged, options));
+    removePreview(options.conversationId);
+    return { ...result, stillInProgress: source.stillInProgress, lastMessageAt: source.lastMessageAt };
+  } finally {
+    rmSync(staged, { recursive: true, force: true }); // Already moved if the save worked.
+  }
+});
